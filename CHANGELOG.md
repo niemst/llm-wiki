@@ -8,6 +8,10 @@ Versions below 1.0 are pre-production — API and file formats may change.
 
 ## [Unreleased]
 
+### Added
+
+- **MCP over loopback HTTP** — `python -m llmwiki.mcp --http 127.0.0.1:PORT` (or `LLMWIKI_MCP_HTTP`) serves `POST /mcp` for many clients from one process. It refuses any `Origin` and non-loopback `Host`, and stops after the reply when its code changes on disk.
+
 ## [1.3.82] — 2026-04-30
 
 #467 — healer-in-CI auto-patch comment workflow. Closes the Playwright Test Agents epic (#462).
