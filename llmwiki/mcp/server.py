@@ -27,12 +27,13 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
 from llmwiki import REPO_ROOT, __version__
-
 
 SERVER_INFO = {
     "name": "llmwiki",
@@ -1057,6 +1058,10 @@ STALE_CODE_NOTE = (
     "note: brain MCP server code changed on disk since this server started; "
     "run /mcp and reconnect brain to load it"
 )
+HTTP_STALE_CODE_NOTE = (
+    "note: brain MCP server code changed on disk; the shared server restarts "
+    "on the new code after this reply"
+)
 _started_code_signature: tuple[int, float] = (0, 0.0)
 _last_stale_check = float("-inf")
 _code_changed = False
@@ -1101,9 +1106,29 @@ def error_response(req_id: Any, code: int, message: str) -> dict[str, Any]:
     }
 
 
-def main() -> int:
+def handle(req: Any) -> dict[str, Any] | None:
+    """Answer one JSON-RPC message; None for a notification."""
+    if not isinstance(req, dict):
+        return error_response(None, -32600, "Invalid Request")
+    method = req.get("method", "")
+    req_id = req.get("id")
+    params = req.get("params", {}) or {}
+    handler = HANDLERS.get(method)
+    if handler is None:
+        if req_id is None:
+            return None
+        return error_response(req_id, -32601, f"Method not found: {method}")
+    try:
+        result = handler(params)
+    except Exception as e:
+        return error_response(req_id, -32603, f"Internal error: {e}")
+    if req_id is None:
+        return None
+    return {"jsonrpc": "2.0", "id": req_id, "result": result}
+
+
+def serve_stdio() -> int:
     """Run the MCP server on stdin/stdout."""
-    _init_code_watch()
     try:
         for line in sys.stdin:
             line = line.strip()
@@ -1114,32 +1139,143 @@ def main() -> int:
             except json.JSONDecodeError:
                 send(error_response(None, -32700, "Parse error"))
                 continue
-
-            method = req.get("method", "")
-            req_id = req.get("id")
-            params = req.get("params", {}) or {}
-
-            handler = HANDLERS.get(method)
-            if handler is None:
-                if req_id is None:
-                    continue  # notifications don't get a response
-                send(error_response(req_id, -32601, f"Method not found: {method}"))
-                continue
-
-            try:
-                result = handler(params)
-            except Exception as e:
-                send(error_response(req_id, -32603, f"Internal error: {e}"))
-                continue
-
-            if req_id is not None:
-                send({"jsonrpc": "2.0", "id": req_id, "result": result})
+            reply = handle(req)
+            if reply is not None:
+                send(reply)
     except KeyboardInterrupt:
         return 0
     except Exception as e:
         sys.stderr.write(f"MCP server error: {e}\n")
         return 1
     return 0
+
+
+HTTP_PATH = "/mcp"
+HTTP_MAX_BODY_BYTES = 4 * 1024 * 1024
+HTTP_IDLE_TIMEOUT_S = 60
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost"}
+
+
+def _host_name(host_header: str) -> str:
+    return host_header.rsplit(":", 1)[0] if host_header.count(":") == 1 else host_header
+
+
+def make_http_server(host: str, port: int) -> ThreadingHTTPServer:
+    """Build a loopback MCP server: POST /mcp, one JSON reply per request.
+
+    It refuses any Origin header (browsers) and any non-loopback Host (DNS
+    rebinding). When the server code changes on disk, it stops after the
+    reply, so that the supervisor (launchd KeepAlive) starts the new code.
+    """
+    # ponytail: one global lock; a long wiki_sync blocks other callers. Per-tool locks if calls queue.
+    handle_lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = HTTP_IDLE_TIMEOUT_S
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _reply(self, status: int, body: dict[str, Any] | None = None) -> None:
+            data = json.dumps(body).encode() if body is not None else b""
+            if status >= 400:
+                self.close_connection = True
+            self.send_response(status)
+            if body is not None:
+                self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            self.wfile.flush()
+
+        def _refused(self) -> bool:
+            if self.headers.get("Origin") is not None:
+                self._reply(403, error_response(None, -32600, "Origin not allowed"))
+                return True
+            if _host_name(self.headers.get("Host", "")) not in LOOPBACK_HOSTS:
+                self._reply(421, error_response(None, -32600, "Host not allowed"))
+                return True
+            return False
+
+        def do_GET(self) -> None:
+            if not self._refused():
+                self.close_connection = True
+                self.send_response(405)
+                self.send_header("Allow", "POST")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        do_DELETE = do_GET
+
+        def do_POST(self) -> None:
+            if self._refused():
+                return
+            if self.path.split("?", 1)[0] != HTTP_PATH:
+                self._reply(404)
+                return
+            try:
+                length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                self._reply(411)
+                return
+            if length < 0 or length > HTTP_MAX_BODY_BYTES:
+                self._reply(413)
+                return
+            try:
+                req = json.loads(self.rfile.read(length))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                self._reply(400, error_response(None, -32700, "Parse error"))
+                return
+            with handle_lock:
+                reply = handle(req)
+                stop = _code_changed
+            if reply is None:
+                self._reply(202)
+            else:
+                self._reply(200, reply)
+            if stop:
+                self.close_connection = True
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+    server = ThreadingHTTPServer((host, port), Handler)
+    # server_close() joins request threads, so a stop never cuts a running call.
+    server.daemon_threads = False
+    return server
+
+
+def serve_http(address: str) -> int:
+    global STALE_CODE_NOTE
+    host, _, port = address.rpartition(":")
+    host = host or "127.0.0.1"
+    if host not in LOOPBACK_HOSTS or not port.isdigit():
+        sys.stderr.write(f"MCP HTTP address must be 127.0.0.1:PORT or localhost:PORT, not {address}\n")
+        return 2
+    STALE_CODE_NOTE = HTTP_STALE_CODE_NOTE
+    server = make_http_server(host, int(port))
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the MCP server: stdio, or HTTP with --http HOST:PORT / LLMWIKI_MCP_HTTP."""
+    args = sys.argv[1:] if argv is None else argv
+    address = os.environ.get("LLMWIKI_MCP_HTTP", "")
+    if "--http" in args:
+        index = args.index("--http")
+        if index + 1 >= len(args):
+            sys.stderr.write("usage: python -m llmwiki.mcp [--http HOST:PORT]\n")
+            return 2
+        address = args[index + 1]
+    _init_code_watch()
+    if address:
+        return serve_http(address)
+    return serve_stdio()
 
 
 if __name__ == "__main__":
