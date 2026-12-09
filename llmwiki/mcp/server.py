@@ -1058,6 +1058,10 @@ STALE_CODE_NOTE = (
     "note: brain MCP server code changed on disk since this server started; "
     "run /mcp and reconnect brain to load it"
 )
+HTTP_STALE_CODE_NOTE = (
+    "note: brain MCP server code changed on disk; the shared server restarts "
+    "on the new code after this reply"
+)
 _started_code_signature: tuple[int, float] = (0, 0.0)
 _last_stale_check = float("-inf")
 _code_changed = False
@@ -1148,6 +1152,7 @@ def serve_stdio() -> int:
 
 HTTP_PATH = "/mcp"
 HTTP_MAX_BODY_BYTES = 4 * 1024 * 1024
+HTTP_IDLE_TIMEOUT_S = 60
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost"}
 
 
@@ -1167,12 +1172,15 @@ def make_http_server(host: str, port: int) -> ThreadingHTTPServer:
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = HTTP_IDLE_TIMEOUT_S
 
         def log_message(self, format: str, *args: Any) -> None:
             return
 
         def _reply(self, status: int, body: dict[str, Any] | None = None) -> None:
             data = json.dumps(body).encode() if body is not None else b""
+            if status >= 400:
+                self.close_connection = True
             self.send_response(status)
             if body is not None:
                 self.send_header("Content-Type", "application/json")
@@ -1192,6 +1200,7 @@ def make_http_server(host: str, port: int) -> ThreadingHTTPServer:
 
         def do_GET(self) -> None:
             if not self._refused():
+                self.close_connection = True
                 self.send_response(405)
                 self.send_header("Allow", "POST")
                 self.send_header("Content-Length", "0")
@@ -1229,12 +1238,21 @@ def make_http_server(host: str, port: int) -> ThreadingHTTPServer:
                 self.close_connection = True
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
 
-    return ThreadingHTTPServer((host, port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
+    # server_close() joins request threads, so a stop never cuts a running call.
+    server.daemon_threads = False
+    return server
 
 
 def serve_http(address: str) -> int:
+    global STALE_CODE_NOTE
     host, _, port = address.rpartition(":")
-    server = make_http_server(host or "127.0.0.1", int(port))
+    host = host or "127.0.0.1"
+    if host not in LOOPBACK_HOSTS or not port.isdigit():
+        sys.stderr.write(f"MCP HTTP address must be 127.0.0.1:PORT or localhost:PORT, not {address}\n")
+        return 2
+    STALE_CODE_NOTE = HTTP_STALE_CODE_NOTE
+    server = make_http_server(host, int(port))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
