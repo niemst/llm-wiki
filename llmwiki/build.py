@@ -30,7 +30,6 @@ import html
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 from collections import defaultdict
@@ -59,6 +58,14 @@ from llmwiki.project_topics import (
     get_project_topics,
     load_project_profile,
     render_topic_chips,
+)
+from llmwiki.site_update import (
+    copy_changed_files,
+    remove_stale_files,
+    renderer_changed_ns as read_renderer_changed_ns,
+    session_html_path,
+    source_mtimes as read_source_mtimes,
+    unchanged_page_inodes,
 )
 from llmwiki.viz_heatmap import collect_session_counts, render_heatmap
 from llmwiki.viz_tokens import (
@@ -1049,7 +1056,6 @@ def render_session(
     if meta.get("tool_calls"):
         bits.append(f'{html.escape(str(meta["tool_calls"]))} tools')
     bits.append(f'<span class="muted">{reading_min} min read</span>')
-    bits.append(render_freshness(meta))
     meta_strip = " · ".join(bits) if bits else ""
 
     tools_list = get_tools_list(meta)
@@ -2342,8 +2348,7 @@ def build_site(
 ) -> int:
     """Build the site, one build per ``out_dir`` at a time (#wiki-sync-errors).
 
-    Two builds in the same ``out_dir`` delete each other's files in the
-    reset step, and the later one fails with rmtree ENOTEMPTY. A second
+    Two builds in the same ``out_dir`` delete each other's files. A second
     build skips instead of waiting: the running build renders the site,
     and the next sync builds again.
     """
@@ -2355,11 +2360,12 @@ def build_site(
         except BlockingIOError:
             print(f"  site build already running for {out_dir}; skipped")
             return 0
-        return _build_site_unlocked(out_dir, synthesize, claude_path, search_mode, seed_project_stubs)
+        return _build_site_unlocked(out_dir, lock_path, synthesize, claude_path, search_mode, seed_project_stubs)
 
 
 def _build_site_unlocked(
     out_dir: Path,
+    lock_path: Path,
     synthesize: bool,
     claude_path: str,
     search_mode: str,
@@ -2373,6 +2379,9 @@ def _build_site_unlocked(
         return 2
 
     print(f"==> scanning {RAW_SESSIONS}")
+    # Read before the content: a source that changes during the build gets a
+    # page with the old time, so the next build renders it again.
+    source_mtimes = read_source_mtimes(RAW_SESSIONS)
     sources = discover_sources(RAW_SESSIONS)
     if not sources:
         print("  no sources found.", file=sys.stderr)
@@ -2392,36 +2401,13 @@ def _build_site_unlocked(
         if stubs_written:
             print(f"  seeded {len(stubs_written)} new wiki/projects/ stubs")
 
-    # Reset output dir (clear contents only — the HTTP server may be cwd'd here)
-    # #py-m12 (#598): drop ignore_errors=True. A failure to remove a
-    # site/ subtree means we'll write a corrupted partial site on top
-    # of stale files; users have hit this when one CI runner left a
-    # read-only directory behind. Surface OSError instead so the build
-    # halts with a clear message.
-    if out_dir.exists():
-        rmtree_errors: list[str] = []
-
-        def _on_rmtree_error(func, path, exc_info):
-            err = exc_info[1] if isinstance(exc_info, tuple) else exc_info
-            rmtree_errors.append(f"{path}: {err}")
-
-        for child in out_dir.iterdir():
-            if child.is_dir():
-                # Python 3.12+ uses onexc; pre-3.12 uses onerror. Use
-                # onerror for back-compat with the 3.9 floor.
-                shutil.rmtree(child, onerror=_on_rmtree_error)
-            else:
-                try:
-                    child.unlink()
-                except OSError as e:
-                    rmtree_errors.append(f"{child}: {e}")
-        if rmtree_errors:
-            raise OSError(
-                "could not reset site dir " + str(out_dir) + ":\n  "
-                + "\n  ".join(rmtree_errors)
-            )
-    else:
-        out_dir.mkdir(parents=True)
+    # Update in place: the old site stays usable while the build runs and after
+    # a stopped build. remove_stale_files deletes what this build leaves behind.
+    out_dir.mkdir(parents=True, exist_ok=True)
+    os.utime(out_dir)
+    build_started_ns = out_dir.stat().st_ctime_ns
+    renderer_changed_ns = read_renderer_changed_ns(lock_path)
+    unchanged_inodes: set[int] = set()
 
     # CSS + JS
     (out_dir / "style.css").write_text(CSS, encoding="utf-8")
@@ -2429,19 +2415,14 @@ def _build_site_unlocked(
     print("  wrote style.css, script.js")
 
     # Copy raw markdown files for "Download .md" links
-    sources_out = out_dir / "sources"
-    if sources_out.exists():
-        shutil.rmtree(sources_out)
-    shutil.copytree(RAW_SESSIONS, sources_out)
-    print(f"  copied raw .md sources to sources/")
+    n_copied = copy_changed_files(RAW_SESSIONS, out_dir / "sources", unchanged_inodes)
+    print(f"  copied {n_copied} new or changed raw sources to sources/")
 
     # v0.7 (#96): copy downloaded image assets into site/assets/
     raw_assets = RAW_DIR / "assets"
     if raw_assets.exists() and any(raw_assets.iterdir()):
         site_assets = out_dir / "assets"
-        if site_assets.exists():
-            shutil.rmtree(site_assets)
-        shutil.copytree(raw_assets, site_assets)
+        copy_changed_files(raw_assets, site_assets, unchanged_inodes)
         asset_count = sum(1 for _ in site_assets.iterdir() if _.is_file())
         print(f"  copied {asset_count} image assets to assets/")
 
@@ -2475,20 +2456,30 @@ def _build_site_unlocked(
         sibling_writers_loaded = False
         sibling_import_error = e
 
+    # Two sources can have the same page path; the last one owns the page.
+    page_owner = {session_html_path(out_dir, p, meta): p for p, meta, _ in sources}
     n_sessions = 0
+    n_unchanged = 0
     n_siblings = 0
     sibling_failures: list[tuple[str, BaseException]] = []
     _wikilink_re = re.compile(r"\[\[([^\]|]+)(?:\|[^\]]*)?\]\]")
     for path, meta, body in sources:
         project = str(meta.get("project") or path.parent.name)
+        html_path = session_html_path(out_dir, path, meta)
+        if page_owner[html_path] != path:
+            continue
+        page_inodes = unchanged_page_inodes(html_path, source_mtimes.get(path), renderer_changed_ns)
+        if page_inodes:
+            unchanged_inodes.update(page_inodes)
+            n_unchanged += 1
+            continue
+        # The .json file marks a complete page: delete it first, write it last.
+        html_path.with_suffix(".json").unlink(missing_ok=True)
         render_session(path, meta, body, out_dir, project)
         n_sessions += 1
 
         if not sibling_writers_loaded:
             continue
-        # render_session writes site/sessions/<project>/<stem>.html;
-        # mirror its path here so the siblings land alongside it.
-        html_path = out_dir / "sessions" / project / f"{path.stem}.html"
         if not html_path.exists():
             continue
         try:
@@ -2499,8 +2490,10 @@ def _build_site_unlocked(
             meta_copy = dict(meta)
             meta_copy.setdefault("slug", str(meta.get("slug", path.stem)))
             meta_copy.setdefault("project", project)
-            write_page_json(html_path, meta_copy, body_stripped, wikilinks_out)
+            json_path = write_page_json(html_path, meta_copy, body_stripped, wikilinks_out)
             n_siblings += 1
+            if path in source_mtimes:
+                os.utime(json_path, ns=(source_mtimes[path], source_mtimes[path]))
         except (OSError, ValueError, RuntimeError) as e:
             # Isolate to this source — the next iteration still attempts
             # both writes. n_siblings increments only after each
@@ -2523,7 +2516,7 @@ def _build_site_unlocked(
             f"first failure: {first_path}: {first_err}",
             file=sys.stderr,
         )
-    print(f"  wrote {n_sessions} session pages")
+    print(f"  wrote {n_sessions} session pages ({n_unchanged} unchanged)")
     if sibling_writers_loaded:
         print(f"  wrote {n_siblings} per-page siblings (.txt + .json)")
 
@@ -2564,6 +2557,11 @@ def _build_site_unlocked(
         print(f"  wrote {len(ai_paths)} AI-consumable exports: {', '.join(sorted(ai_paths.keys()))}")
     except (OSError, ValueError, RuntimeError) as e:
         print(f"  warning: AI exports failed: {e}", file=sys.stderr)
+
+    # Before the graph: it links only to pages that exist.
+    n_removed = sum(
+        remove_stale_files(out_dir / pages, unchanged_inodes, build_started_ns) for pages in ("sessions", "projects")
+    )
 
     # v1.1 (#118): copy the interactive knowledge graph into the site
     # so the "Graph" nav link works without a separate `llmwiki graph` step.
@@ -2608,6 +2606,13 @@ def _build_site_unlocked(
     # render_session loop above (#py-m8 / #594). The duplicate walk and
     # html_path.exists() guard are gone; siblings now write inside the
     # same iteration that produced the HTML.
+
+    # After the last writer, so that a stopped build keeps the old graph and docs.
+    # write_manifest replaces the old manifest below.
+    unchanged_inodes.update(p.stat().st_ino for p in out_dir.glob("manifest.json"))
+    n_removed += remove_stale_files(out_dir, unchanged_inodes, build_started_ns)
+    if n_removed:
+        print(f"  removed {n_removed} files that no source needs")
 
     # v0.4: Build manifest with SHA-256 hashes
     try:

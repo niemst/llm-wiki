@@ -8,6 +8,10 @@ Versions below 1.0 are pre-production — API and file formats may change.
 
 ## [Unreleased]
 
+### Changed
+
+- **`build` updates the site in place** — it renders only sessions whose source or the package code changed, copies only changed raw files, and deletes files whose source is gone. A stopped build leaves the old site. Session pages no longer show the freshness badge, because an unchanged page would keep an old age.
+
 ### Added
 
 - **MCP over loopback HTTP** — `python -m llmwiki.mcp --http 127.0.0.1:PORT` (or `LLMWIKI_MCP_HTTP`) serves `POST /mcp` for many clients from one process. It refuses any `Origin` and non-loopback `Host`, and stops after the reply when its code changes on disk.
