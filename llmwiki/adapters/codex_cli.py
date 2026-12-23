@@ -27,11 +27,11 @@ from llmwiki.adapters.base import BaseAdapter
 # Codex writes these as user messages, but no user typed them.
 _INJECTED_TEXT = re.compile(
     r"\s*(?:<(environment_context|recommended_plugins|user_instructions|codex_internal_context"
-    r"|hook_prompt|turn_aborted)\b[^>]*>.*?</\1>"
-    r"|# AGENTS\.md instructions.*?</INSTRUCTIONS>)\s*",
+    r"|hook_prompt|turn_aborted|system[_-]instruction)\b[^>]*>.*?</\1>"
+    r"|# AGENTS\.md instructions[^\n]*\s*<INSTRUCTIONS>.*?</INSTRUCTIONS>)\s*",
     re.DOTALL,
 )
-_TOOL_CALL_TYPES = {"custom_tool_call", "function_call", "local_shell_call"}
+_TOOL_CALL_TYPES = ("custom_tool_call", "function_call", "local_shell_call")
 _TOOL_NAME = re.compile(r"[\w.:-]+")
 
 

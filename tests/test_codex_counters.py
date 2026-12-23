@@ -80,6 +80,8 @@ def test_frontmatter_holds_the_counters():
     ("<environment_context>a</environment_context>\n\nFix the parser", "Fix the parser"),
     ("<hook_prompt id='1'>a</hook_prompt><turn_aborted>b</turn_aborted>\nGo on", "Go on"),
     ("# AGENTS.md instructions are stale, please rewrite", "# AGENTS.md instructions are stale, please rewrite"),
+    ("# AGENTS.md instructions are wrong\nat </INSTRUCTIONS> x", "# AGENTS.md instructions are wrong\nat </INSTRUCTIONS> x"),
+    ("<system_instruction>a</system_instruction>Go", "Go"),
     ("<environment_context> is not closed", "<environment_context> is not closed"),
 ])
 def test_typed_text_next_to_injected_context_stays(text, typed):
@@ -87,7 +89,7 @@ def test_typed_text_next_to_injected_context_stays(text, typed):
 
 
 @pytest.mark.parametrize("payload", [
-    None, [], "x", {"type": "token_count", "info": []}, {"type": "token_count", "info": {"total_token_usage": [1]}},
+    None, [], "x", {"type": []}, {"type": {}}, {"type": "token_count", "info": []}, {"type": "token_count", "info": {"total_token_usage": [1]}},
     {"type": "token_count", "info": {"total_token_usage": {"input_tokens": "n/a", "output_tokens": float("inf")}}},
 ])
 def test_malformed_events_do_not_stop_the_sync(payload):
