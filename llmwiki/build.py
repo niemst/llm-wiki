@@ -66,6 +66,7 @@ from llmwiki.site_update import (
     session_html_path,
     source_mtimes as read_source_mtimes,
     unchanged_page_inodes,
+    write_if_changed,
 )
 from llmwiki.viz_heatmap import collect_session_counts, render_heatmap
 from llmwiki.viz_tokens import (
@@ -1164,12 +1165,10 @@ def render_project_page(
         umsgs = meta.get("user_messages", "")
         tcalls = meta.get("tool_calls", "")
         href = f"../sessions/{project_slug}/{p.stem}.html"
-        badge = render_freshness(meta)
         return f"""  <a class="card" href="{href}">
     <div class="card-title">{html.escape(str(title))}</div>
     <div class="card-meta">{html.escape(str(date))} · {html.escape(str(model))}</div>
     <div class="card-stats muted">{html.escape(str(umsgs))} messages · {html.escape(str(tcalls))} tool calls</div>
-    <div class="card-badge">{badge}</div>
   </a>"""
 
     cards_main = "\n".join(card(p, m) for p, m, _ in main_sessions)
@@ -1190,17 +1189,19 @@ def render_project_page(
         link_prefix="../",
     )
 
-    # v0.8 (#64, #72): per-project 365-day heatmap — same window as the
-    # aggregate on the home page, but filtered to just this project's
-    # sessions. Sparse projects (only a handful of sessions) still render
+    # v0.8 (#64, #72): per-project 365-day heatmap, filtered to just this
+    # project's sessions. The window ends on the last session day, not today:
+    # the page then changes only with its sessions, not on each build day. Sparse projects (only a handful of sessions) still render
     # the full grid with the rest as level-0 cells, so the shape matches.
     proj_entries = [m for _, m, _ in sessions]
     proj_counts = collect_session_counts(proj_entries, project_slug=project_slug)
-    proj_heatmap = render_heatmap(proj_counts, title_prefix=f"{project_slug} activity")
+    proj_heatmap = render_heatmap(
+        proj_counts, end_date=max(proj_counts, default=None), title_prefix=f"{project_slug} activity"
+    )
     heatmap_block = f"""<section class="section heatmap-section">
   <div class="container">
     <div class="activity-heatmap">
-      <div class="heatmap-label muted">Activity · last 365 days · {html.escape(project_slug)}</div>
+      <div class="heatmap-label muted">Activity · 365 days up to the last session · {html.escape(project_slug)}</div>
       {proj_heatmap}
     </div>
   </div>
@@ -1300,7 +1301,7 @@ def render_project_page(
 
     out_path = out_dir / "projects" / f"{project_slug}.html"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(page, encoding="utf-8")
+    write_if_changed(out_path, page)
     return out_path
 
 
@@ -2057,7 +2058,7 @@ def build_search_index(
     for project_slug, entries in sorted(chunks.items()):
         chunk_path = chunks_dir / f"{project_slug}.json"
         data = json.dumps(entries, ensure_ascii=False)
-        chunk_path.write_text(data, encoding="utf-8")
+        write_if_changed(chunk_path, data)
         chunk_manifest.append(f"search-chunks/{project_slug}.json")
         total_chunk_bytes += len(data.encode("utf-8"))
 

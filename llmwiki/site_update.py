@@ -53,6 +53,23 @@ def unchanged_page_inodes(html_path: Path, source_mtime_ns: Optional[int], rende
     return [page.st_ino, text.st_ino, data.st_ino]
 
 
+def write_if_changed(path: Path, text: str) -> None:
+    """Write a generated page only when its bytes differ from the file on disk.
+
+    An unchanged file keeps its mtime. Setting the times again moves its ctime,
+    which tells remove_stale_files that this build still needs it.
+    """
+    data = text.encode("utf-8")
+    try:
+        if path.read_bytes() == data:
+            found = path.stat()
+            os.utime(path, ns=(found.st_atime_ns, found.st_mtime_ns))
+            return
+    except FileNotFoundError:
+        pass
+    path.write_bytes(data)
+
+
 def source_mtimes(root: Path) -> dict[Path, int]:
     mtimes: dict[Path, int] = {}
     for source in root.rglob("*.md"):

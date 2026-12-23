@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 
 import pytest
 
@@ -233,6 +234,51 @@ def test_projects_that_differ_in_case_keep_their_pages(site):
     _rebuild(site)
     assert _rebuild(site) == (set(), set())
     assert (site / "site/sessions/Demo/three.html").exists()
+
+
+def _generated_files(root):
+    out_dir = root / "site"
+    files = [*out_dir.glob("projects/*.html"), *out_dir.glob("search-chunks/*.json")]
+    return {str(p.relative_to(out_dir)): p.stat().st_mtime_ns for p in files if p.name != "index.html"}
+
+
+def _set_today(monkeypatch, day):
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 4, day, 12, tzinfo=tz)
+
+    monkeypatch.setattr("llmwiki.viz_heatmap.datetime", Clock)
+    monkeypatch.setattr(build, "_BUILD_NOW", datetime(2026, 4, day, 12))
+
+
+def test_next_day_writes_only_the_project_files_with_a_changed_session(site, monkeypatch):
+    _session(site, "three", project="other")
+    _set_today(monkeypatch, 10)
+    _rebuild(site)
+    before = _generated_files(site)
+    _set_today(monkeypatch, 11)
+    _session(site, "three", "second text", project="other")
+    _session(site, "four", project="other")
+    _rebuild(site)
+    after = _generated_files(site)
+    assert before.keys() == after.keys()
+    assert {name for name in after if after[name] != before[name]} == {
+        "projects/other.html", "search-chunks/other.json"}
+
+
+def test_updated_site_equals_a_full_build(site, monkeypatch):
+    _set_today(monkeypatch, 10)
+    _session(site, "three", project="other")
+    _rebuild(site)
+    _set_today(monkeypatch, 20)
+    _session(site, "one", "second text")
+    (site / "raw/sessions/three.md").unlink()
+    _rebuild(site)
+    build.build_site(out_dir=site / "full/site")
+    updated, full = ({p.relative_to(root): p.read_bytes() for p in root.rglob("*")
+                      if p.is_file() and p.name != "manifest.json"} for root in (site / "site", site / "full/site"))
+    assert updated == full
 
 
 def test_session_page_has_no_freshness_badge(site):
