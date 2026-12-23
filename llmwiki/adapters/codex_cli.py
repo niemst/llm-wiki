@@ -23,6 +23,28 @@ from llmwiki.adapters import register
 from llmwiki.adapters.base import BaseAdapter
 
 
+# Codex writes these as user messages, but no user typed them.
+_INJECTED_PREFIXES = (
+    "# AGENTS.md instructions",
+    "<environment_context>",
+    "<recommended_plugins>",
+    "<user_instructions>",
+)
+_TOOL_CALL_TYPES = {"custom_tool_call", "function_call", "local_shell_call"}
+
+
+def _claude_style_usage(total: dict[str, Any]) -> dict[str, int]:
+    """Codex counts cached tokens inside input_tokens; Claude counts them apart."""
+    cached = int(total.get("cached_input_tokens") or 0)
+    written = int(total.get("cache_write_input_tokens") or 0)
+    return {
+        "input_tokens": max(0, int(total.get("input_tokens") or 0) - cached - written),
+        "cache_read_input_tokens": cached,
+        "cache_creation_input_tokens": written,
+        "output_tokens": int(total.get("output_tokens") or 0),
+    }
+
+
 @register("codex_cli")
 class CodexCliAdapter(BaseAdapter):
     """Codex CLI — reads ~/.codex/sessions/**/*.jsonl (v0.3 production)"""
@@ -110,6 +132,9 @@ class CodexCliAdapter(BaseAdapter):
         - response_item(role=user, type=message) → user record
         - response_item(role=assistant, type=message) → assistant record
         - response_item(type=web_search_call) → tool_use record
+        - response_item(custom_tool_call, function_call, local_shell_call)
+          → tool_use record with the name only: arguments can hold secrets
+        - event_msg(type=token_count) → usage of the last assistant record
         - event_msg(type=task_started) → turn boundary (triggers slug)
         - Everything else → skipped gracefully
         """
@@ -119,6 +144,7 @@ class CodexCliAdapter(BaseAdapter):
         session_id = ""
         cwd = ""
         model = ""
+        total_usage: dict[str, Any] = {}
         for r in records:
             if r.get("type") == "session_meta":
                 p = r.get("payload", {})
@@ -157,7 +183,8 @@ class CodexCliAdapter(BaseAdapter):
                             text_parts.append(block.get("text", ""))
                         elif isinstance(block, str):
                             text_parts.append(block)
-                    text = "\n".join(text_parts).strip()
+                    typed = [t for t in text_parts if not t.lstrip().startswith(_INJECTED_PREFIXES)]
+                    text = "\n".join(typed).strip()
                     if text:
                         out.append({
                             "type": "user",
@@ -204,16 +231,36 @@ class CodexCliAdapter(BaseAdapter):
                     })
                     continue
 
+                if item_type in _TOOL_CALL_TYPES:
+                    out.append({
+                        "type": "assistant",
+                        "message": {
+                            "role": "assistant",
+                            "content": [{
+                                "type": "tool_use",
+                                "name": payload.get("name") or "shell",
+                                "input": {},
+                            }],
+                        },
+                        "timestamp": ts,
+                    })
+                    continue
+
                 if item_type == "reasoning":
                     # Thinking block — skip by default (matches Claude config)
                     continue
 
             if rtype == "event_msg":
                 # Turn lifecycle events — mostly metadata, not conversation
+                if payload.get("type") == "token_count":
+                    total_usage = (payload.get("info") or {}).get("total_token_usage") or total_usage
                 continue
 
             # Unknown record type — skip gracefully (never crash)
 
+        last_answer = next((r for r in reversed(out) if r["type"] == "assistant"), None)
+        if last_answer and total_usage:
+            last_answer["message"]["usage"] = _claude_style_usage(total_usage)
         return out
 
     def is_subagent(self, path: Path) -> bool:
