@@ -16,6 +16,7 @@ Both are checked. Users can override via config.json.
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -24,24 +25,63 @@ from llmwiki.adapters.base import BaseAdapter
 
 
 # Codex writes these as user messages, but no user typed them.
-_INJECTED_PREFIXES = (
-    "# AGENTS.md instructions",
-    "<environment_context>",
-    "<recommended_plugins>",
-    "<user_instructions>",
+_INJECTED_TEXT = re.compile(
+    r"\s*(?:<(environment_context|recommended_plugins|user_instructions|codex_internal_context"
+    r"|hook_prompt|turn_aborted)\b[^>]*>.*?</\1>"
+    r"|# AGENTS\.md instructions.*?</INSTRUCTIONS>)\s*",
+    re.DOTALL,
 )
 _TOOL_CALL_TYPES = {"custom_tool_call", "function_call", "local_shell_call"}
+_TOOL_NAME = re.compile(r"[\w.:-]+")
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _own_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Leave out the parent's history, which a forked session file starts with."""
+    clean = [{**r, "payload": _dict(r.get("payload"))} for r in records if isinstance(r, dict)]
+    metas = [r["payload"] for r in clean if r.get("type") == "session_meta"]
+    start = metas[0].get("subagent_history_start_ordinal") if metas else None
+    if not isinstance(start, int):
+        return clean
+    return [
+        r for r in clean
+        if r.get("type") != "response_item"
+        or not isinstance(r.get("ordinal"), int)
+        or r["ordinal"] >= start
+    ]
+
+
+def _typed_text(text: Any) -> str:
+    if not isinstance(text, str):
+        return ""
+    while True:
+        injected = _INJECTED_TEXT.match(text)
+        if not injected:
+            return text
+        text = text[injected.end():]
+
+
+def _tool_name(name: Any) -> str:
+    if name is None:
+        return "shell"
+    return name if isinstance(name, str) and _TOOL_NAME.fullmatch(name) else "unknown_tool"
 
 
 def _claude_style_usage(total: dict[str, Any]) -> dict[str, int]:
     """Codex counts cached tokens inside input_tokens; Claude counts them apart."""
-    cached = int(total.get("cached_input_tokens") or 0)
-    written = int(total.get("cache_write_input_tokens") or 0)
+    def count(key: str) -> int:
+        value = total.get(key)
+        return value if type(value) is int else 0
+
+    cached, written = count("cached_input_tokens"), count("cache_write_input_tokens")
     return {
-        "input_tokens": max(0, int(total.get("input_tokens") or 0) - cached - written),
+        "input_tokens": max(0, count("input_tokens") - cached - written),
         "cache_read_input_tokens": cached,
         "cache_creation_input_tokens": written,
-        "output_tokens": int(total.get("output_tokens") or 0),
+        "output_tokens": count("output_tokens"),
     }
 
 
@@ -138,6 +178,7 @@ class CodexCliAdapter(BaseAdapter):
         - event_msg(type=task_started) → turn boundary (triggers slug)
         - Everything else → skipped gracefully
         """
+        records = _own_records(records)
         out: list[dict[str, Any]] = []
 
         # Extract session metadata first
@@ -183,8 +224,7 @@ class CodexCliAdapter(BaseAdapter):
                             text_parts.append(block.get("text", ""))
                         elif isinstance(block, str):
                             text_parts.append(block)
-                    typed = [t for t in text_parts if not t.lstrip().startswith(_INJECTED_PREFIXES)]
-                    text = "\n".join(typed).strip()
+                    text = "\n".join(filter(None, map(_typed_text, text_parts))).strip()
                     if text:
                         out.append({
                             "type": "user",
@@ -238,7 +278,7 @@ class CodexCliAdapter(BaseAdapter):
                             "role": "assistant",
                             "content": [{
                                 "type": "tool_use",
-                                "name": payload.get("name") or "shell",
+                                "name": _tool_name(payload.get("name")),
                                 "input": {},
                             }],
                         },
@@ -253,7 +293,7 @@ class CodexCliAdapter(BaseAdapter):
             if rtype == "event_msg":
                 # Turn lifecycle events — mostly metadata, not conversation
                 if payload.get("type") == "token_count":
-                    total_usage = (payload.get("info") or {}).get("total_token_usage") or total_usage
+                    total_usage = _dict(_dict(payload.get("info")).get("total_token_usage")) or total_usage
                 continue
 
             # Unknown record type — skip gracefully (never crash)

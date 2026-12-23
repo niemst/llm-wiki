@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from llmwiki import convert
 from llmwiki.adapters.codex_cli import CodexCliAdapter
 
@@ -52,7 +54,7 @@ def test_token_totals_are_the_last_cumulative_count():
 
 def test_injected_context_is_no_user_message():
     records = _normalize(
-        _message("user", "# AGENTS.md instructions for /work\n\nrules", "<environment_context>x</environment_context>"),
+        _message("user", "# AGENTS.md instructions for /work\n\n<INSTRUCTIONS>rules</INSTRUCTIONS>", "<environment_context>x</environment_context>"),
         _message("user", "<environment_context>y</environment_context>", "Fix the parser"),
         _message("assistant", "Done"),
     )
@@ -72,3 +74,40 @@ def test_frontmatter_holds_the_counters():
     assert "\nuser_messages: 1\n" in page
     assert "\ntool_calls: 1\n" in page
     assert '"output": 25' in page
+
+
+@pytest.mark.parametrize(("text", "typed"), [
+    ("<environment_context>a</environment_context>\n\nFix the parser", "Fix the parser"),
+    ("<hook_prompt id='1'>a</hook_prompt><turn_aborted>b</turn_aborted>\nGo on", "Go on"),
+    ("# AGENTS.md instructions are stale, please rewrite", "# AGENTS.md instructions are stale, please rewrite"),
+    ("<environment_context> is not closed", "<environment_context> is not closed"),
+])
+def test_typed_text_next_to_injected_context_stays(text, typed):
+    assert [r["message"]["content"] for r in _normalize(_message("user", text))] == [typed]
+
+
+@pytest.mark.parametrize("payload", [
+    None, [], "x", {"type": "token_count", "info": []}, {"type": "token_count", "info": {"total_token_usage": [1]}},
+    {"type": "token_count", "info": {"total_token_usage": {"input_tokens": "n/a", "output_tokens": float("inf")}}},
+])
+def test_malformed_events_do_not_stop_the_sync(payload):
+    records = _normalize(_message("assistant", "Done"), {"type": "event_msg", "payload": payload},
+                         {"type": "response_item", "payload": payload})
+    assert set(convert.compute_token_totals(records).values()) == {0}
+
+
+@pytest.mark.parametrize("name", [{"a": 1}, 7, "x\n---\nevil: 1", ""])
+def test_a_malformed_tool_name_is_replaced(name):
+    assert convert.compute_tool_counts(_normalize(_item(type="function_call", name=name))) == {"unknown_tool": 1}
+
+
+def test_a_forked_session_counts_only_its_own_records():
+    history = [_message("user", "Parent task"), _item(type="function_call", name="wait")]
+    own = [_message("user", "Child task"), _item(type="function_call", name="exec")]
+    meta = {"type": "session_meta", "payload": {"id": "child", "subagent_history_start_ordinal": 3}}
+    parent_meta = {"type": "session_meta", "payload": {"id": "parent"}}
+    records = [{**r, "ordinal": n} for n, r in enumerate([meta, parent_meta, *history, *own])]
+    records[3]["ordinal"], records[4]["ordinal"] = 2, 3
+    normalized = _normalize(*records)
+    assert convert.count_user_messages(normalized) == 1
+    assert convert.compute_tool_counts(normalized) == {"exec": 1}
