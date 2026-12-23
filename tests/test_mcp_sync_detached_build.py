@@ -36,6 +36,7 @@ class _PopenRecorder:
 @pytest.fixture
 def popen(monkeypatch, tmp_path):
     recorder = _PopenRecorder()
+    monkeypatch.setenv("BRAIN_SITE_BUILD", "1")
     monkeypatch.setattr(server.subprocess, "Popen", recorder)
     monkeypatch.setattr(cli, "SITE_BUILD_LOG", tmp_path / "site.build.log")
     monkeypatch.setattr(cli, "_load_schedule_config", lambda: {"build": "on-sync", "lint": "manual"})
@@ -123,6 +124,18 @@ def test_manual_build_schedule_starts_no_build(popen, convert, monkeypatch):
     monkeypatch.setattr(cli, "_load_schedule_config", lambda: {"build": "manual", "lint": "manual"})
     cli.main(["mcp-sync"])
     assert popen.started == []
+
+
+@pytest.mark.parametrize("value", [None, "", "0"])
+def test_site_build_switch_off_converts_and_starts_no_build(popen, convert, monkeypatch, capsys, value):
+    if value is None:
+        monkeypatch.delenv("BRAIN_SITE_BUILD")
+    else:
+        monkeypatch.setenv("BRAIN_SITE_BUILD", value)
+    assert cli.main(["mcp-sync"]) == 0
+    assert convert.dry_run_seen == [False]
+    assert popen.started == []
+    assert "site build is off (BRAIN_SITE_BUILD=1 turns it on)" in capsys.readouterr().out
 
 
 def test_oversized_build_log_is_truncated(popen, convert, monkeypatch):

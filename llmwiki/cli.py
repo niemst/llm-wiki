@@ -226,6 +226,8 @@ def _start_detached_site_build() -> str:
     lock skips this build when another build already runs."""
     if not _should_run_after_sync(_load_schedule_config()["build"]):
         return ""
+    if os.environ.get("BRAIN_SITE_BUILD") != "1":
+        return "\n  site build is off (BRAIN_SITE_BUILD=1 turns it on)"
     try:
         oversized = SITE_BUILD_LOG.is_file() and SITE_BUILD_LOG.stat().st_size > SITE_BUILD_LOG_MAX_BYTES
         with SITE_BUILD_LOG.open("wb" if oversized else "ab") as log:
@@ -772,7 +774,7 @@ def build_parser() -> argparse.ArgumentParser:
     sync.set_defaults(func=cmd_sync)
 
     mcp_sync = sub.add_parser(
-        "mcp-sync", help="wiki_sync MCP policy: convert, then start the site build detached",
+        "mcp-sync", help="wiki_sync MCP policy: convert, then start the site build detached if BRAIN_SITE_BUILD=1",
     )
     mcp_sync.add_argument("--dry-run", action="store_true")
     mcp_sync.set_defaults(func=cmd_mcp_sync)

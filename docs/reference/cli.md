@@ -110,7 +110,8 @@ python3 -m llmwiki sync --force
 
 Run by the MCP `wiki_sync` tool in a fresh process per call. Converts with
 `sync --no-auto-build` (or `sync --dry-run`), then starts the site build
-detached on a successful live run. Use `--dry-run` to list what would convert.
+detached on a successful live run when `BRAIN_SITE_BUILD=1` is set; without it
+no build starts. Use `--dry-run` to list what would convert.
 
 ```bash
 llmwiki mcp-sync --dry-run
