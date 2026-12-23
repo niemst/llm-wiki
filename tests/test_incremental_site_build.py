@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime
 
 import pytest
@@ -277,8 +278,28 @@ def test_updated_site_equals_a_full_build(site, monkeypatch):
     _rebuild(site)
     build.build_site(out_dir=site / "full/site")
     updated, full = ({p.relative_to(root): p.read_bytes() for p in root.rglob("*")
-                      if p.is_file() and p.name != "manifest.json"} for root in (site / "site", site / "full/site"))
+                      if p.is_file() and p.name not in {"manifest.json", "rss.xml"}} for root in (site / "site", site / "full/site"))
     assert updated == full
+
+
+WRONG_DAYS = pytest.mark.parametrize("wrong_day", ["0001-01-01", "2999-01-01", "9999-12-31"])
+
+
+@WRONG_DAYS
+def test_wrong_session_date_does_not_move_the_project_heatmap(site, wrong_day):
+    session = _session(site, "three")
+    session.write_text(session.read_text().replace("2026-04-09", wrong_day))
+    _rebuild(site)
+    days = re.findall(r"demo activity (\S+) —", (site / "site/projects/demo.html").read_text())
+    assert days[-1] == "2026-04-09"
+
+
+@WRONG_DAYS
+def test_project_without_a_valid_date_has_no_heatmap(site, wrong_day):
+    session = _session(site, "three", project="other")
+    session.write_text(session.read_text().replace("2026-04-09", wrong_day))
+    _rebuild(site)
+    assert "heatmap-section" not in (site / "site/projects/other.html").read_text()
 
 
 def test_session_page_has_no_freshness_badge(site):

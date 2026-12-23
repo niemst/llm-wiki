@@ -33,7 +33,7 @@ import re
 import subprocess
 import sys
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -1191,14 +1191,20 @@ def render_project_page(
 
     # v0.8 (#64, #72): per-project 365-day heatmap, filtered to just this
     # project's sessions. The window ends on the last session day, not today:
-    # the page then changes only with its sessions, not on each build day. Sparse projects (only a handful of sessions) still render
-    # the full grid with the rest as level-0 cells, so the shape matches.
+    # the page then changes only with its sessions, not on each build day.
+    # Dates from a wrong clock (before 1970 or after today) do not move the
+    # window. Sparse projects (only a handful of sessions) still render the
+    # full grid with the rest as level-0 cells, so the shape matches.
     proj_entries = [m for _, m, _ in sessions]
     proj_counts = collect_session_counts(proj_entries, project_slug=project_slug)
-    proj_heatmap = render_heatmap(
-        proj_counts, end_date=max(proj_counts, default=None), title_prefix=f"{project_slug} activity"
-    )
-    heatmap_block = f"""<section class="section heatmap-section">
+    today = datetime.now(timezone.utc).date()
+    last_day = max((day for day in proj_counts if date(1970, 1, 1) <= day <= today), default=None)
+    heatmap_block = ""
+    if last_day:
+        proj_heatmap = render_heatmap(
+            proj_counts, end_date=last_day, title_prefix=f"{project_slug} activity"
+        )
+        heatmap_block = f"""<section class="section heatmap-section">
   <div class="container">
     <div class="activity-heatmap">
       <div class="heatmap-label muted">Activity · 365 days up to the last session · {html.escape(project_slug)}</div>

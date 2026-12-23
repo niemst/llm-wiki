@@ -11,7 +11,7 @@ Versions below 1.0 are pre-production — API and file formats may change.
 ### Changed
 
 - **`build` updates the site in place** — it renders only sessions whose source or the package code changed, copies only changed raw files, and deletes files whose source is gone. A stopped build leaves the old site. Session pages no longer show the freshness badge, because an unchanged page would keep an old age.
-- **`build` writes project pages and search chunks only when their content changes** — a project page now depends only on its sessions: its heatmap ends on the last session day instead of today, and its session cards no longer show the freshness badge. The home page and the project list keep both.
+- **`build` writes project pages and search chunks only when their content changes** — a project page now depends only on its sessions: its heatmap ends on the last session day instead of today (no heatmap without a valid session date), and its session cards no longer show the freshness badge. The home page and the project list keep both.
 
 ### Added
 
